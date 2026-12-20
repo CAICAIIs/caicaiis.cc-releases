@@ -21,7 +21,7 @@
 <li>最后用 AgentX 的 Weka 轨迹做多轮回放，对比粘性路由、不同主机内存大小下的主线 Store、全读对端和并行拼装，主要看 TTFT、源端 Decode 延迟、Store 写流量和 <code>gen</code> 冲突率；再做覆盖、取消、重启测试确认输出没错。</li>
 </ol>
 </blockquote>
-<p><img alt="整体架构：轻量目录记着对端显存的位置和版本号，B 并行去拉 Store 和对端显存，读完批量核对 gen。" data-image-component="true" loading="lazy" decoding="async" fetchpriority="auto" width="1360" height="872" src="/_astro/arch.tRAK8m1c_Z2nb2NO.webp" ></p>
+<p><img alt="整体架构：轻量目录记着对端显存的位置和版本号，B 并行去拉 Store 和对端显存，读完批量核对 gen。" data-image-component="true" loading="lazy" decoding="async" fetchpriority="auto" width="1360" height="1004" src="/_astro/arch.C20qqWKb_1wEVex.webp" ></p>
 <p>（用 ai 大人帮我先画了图）</p>
 <h2 id="为什么先从远程-hbm-下手">为什么先从远程 HBM 下手</h2>
 <p>平时我在 <a href="https://github.com/kvcache-ai/Mooncake" rel="noopener noreferrer" target="_blank">Mooncake</a> 主要维护 Store 和传输引擎，<a href="https://github.com/vllm-project/vllm" rel="noopener noreferrer" target="_blank">vLLM</a> 这边看得比较多的是 P/D 分离。vLLM 里本来就有 <a href="https://github.com/vllm-project/vllm/blob/aa95b6f13c622222dc77e47b935515654c08336c/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/connector.py" rel="noopener noreferrer" target="_blank">MooncakeStoreConnector</a>，配 Mooncake Store 已经能把 KV 写进 DRAM 或 SSD 再读回来，所以 Store 这层其实是现成的，少的是直接从另一台机器显存里拉 KV 这块。</p>
@@ -29,19 +29,19 @@
 <h2 id="第一步无租约读-a-的显存">第一步，无租约读 A 的显存</h2>
 <p>先看个最简单的场景：A 和 B 两个实例跑同一个全注意力模型，TP 配置和 KV 布局都一样。上一轮在 A 上算完，下一轮路由到了 B。</p>
 <p>比如新请求前面有 32K token 的代码和对话记录，末尾多了 2K 报错，总共 34K。B 本地只命中了前 8K，Store 里有前 28K，A 显存里的 32K 也还在。扣掉本地的 8K，如果只能二选一，要么从 Store 读 20K 再算 6K，要么全从 A 读 24K 再算 2K。但这两段其实可以同时拉：B 一边从 Store 读 <code>8–28K</code>（20K），一边从 A 读 <code>28–32K</code>（4K），自己只算最后 2K。下图里每格代表 2K token。</p>
-<p><img alt="一条 34K 的请求，B 可以并行从 Store 读 8–28K、从对端 A 读 28–32K，最后只重算 2K。" data-image-component="true" loading="lazy" decoding="async" fetchpriority="auto" width="1360" height="760" src="/_astro/prefix.BTG03wiU_Z1kXuYH.webp" ></p>
+<p><img alt="一条 34K 的请求，B 可以并行从 Store 读 8–28K、从对端 A 读 28–32K，最后只重算 2K。" data-image-component="true" loading="lazy" decoding="async" fetchpriority="auto" width="1360" height="852" src="/_astro/prefix.DaqiwDAg_Z111ETs.webp" ></p>
 <p>写 <a href="https://github.com/vllm-project/vllm/pull/61974" rel="noopener noreferrer" target="_blank">MooncakePullConnector</a> 的时候，我也做过从对端显存拉 KV，但这里麻烦的点不一样：Agent 跑单测、等工具返回时，A 上那条请求早就结束了。纯 RDMA 只管把数据传过去，不管请求结束后这些块还能活多久。</p>
 <p>比如 B 想读的某段 KV 落在 A 的 7 号物理块。上一轮一结束，7 号块的引用计数就掉回 0，随时可能被 A 分给新请求。要防读到一半块被覆盖，最常见的做法（比如 vLLM <a href="https://github.com/vllm-project/vllm/issues/64295" rel="noopener noreferrer" target="_blank">RFC #64295</a>）是加远端租约：B 读之前先发 RPC 给 A，等 A 把块锁住再读，读完再通知释放。</p>
 <p>但在多轮 Agent 里，远端租约有两个麻烦。先说延迟，vLLM 的 <code>BlockPool</code> 无锁，只能由 A 的调度线程改，加引用就得等 A 走到下一个调度 step 边界，忙的时候一个 step 要 15–40 ms；上面并行拼装里 A 这段才 <code>4K</code>（0.5 GiB），传过去只要 20 ms 左右，等租约反而比传数据还久。另外清理状态也很麻烦，B 读到一半取消或者崩了，没来得及发释放消息，A 的块就会一直锁着；为了防泄漏还得写一套 TTL、心跳续约和取消清理逻辑，A 的显存回收就跟 B 的网络状态绑死了。</p>
 <p>所以我想是有没有更轻的办法呢，不去做远端租约，而是借 Linux 内核里 <a href="https://docs.kernel.org/locking/seqlock.html" rel="noopener noreferrer" target="_blank">Seqlock（顺序锁）</a>的思路，改成单边 RDMA 乐观读加 <code>gen[]</code> 校验：</p>
-<p><img alt="远端租约需要先等 A 走到调度 step 边界再传输，无租约乐观读直接拉取并在结束后批量读 gen 校验。" data-image-component="true" loading="lazy" decoding="async" fetchpriority="auto" width="1360" height="648" src="/_astro/lease-vs-opt.zyDvDTQm_1724MR.webp" ></p>
+<p><img alt="远端租约需要先等 A 走到调度 step 边界再传输，无租约乐观读直接拉取并在结束后批量读 gen 校验。" data-image-component="true" loading="lazy" decoding="async" fetchpriority="auto" width="1360" height="772" src="/_astro/lease-vs-opt.BO3bcUBD_ZFtayK.webp" ></p>
 <ol>
 <li>A 在注册给 RDMA 的连续 host 内存里，给每个逻辑块放一个 64 位递增计数 <code>gen[block_id]</code>，再带上实例启动 <code>epoch</code>（免得 A 重启后 <code>gen</code> 从 0 开始撞号）。调度器每次准备重新分配这个块时，在下发写 kernel <strong>之前</strong>先把 <code>gen[block_id]</code> 加一。</li>
 <li><a href="https://github.com/vllm-project/vllm/blob/62ff14d72015883b4718576dce9025cb34f6223a/vllm/v1/core/block_pool.py#L279-L305" rel="noopener noreferrer" target="_blank">vLLM 把块哈希写进前缀缓存的时机</a>可能早于 GPU forward 写完 KV（此时 GPU 还没把数据真正写进显存），所以 A 要把分配时记下的 <code>g0</code> 绑在 CUDA event 上，等 GPU 写完再核对一次 <code>current_gen == g0</code>，没变才上报，免得回调来晚了把旧 KV 配上了新版本号。</li>
 <li>B 从目录拿到 <code>(block_id, epoch, g0)</code>，直接发单边 RDMA Read 把 KV 拉到自己目标块；<strong>等这批 RDMA Read 的 CQE 全回来后</strong>，再对连续的 <code>gen[]</code> 表发一次批量 RDMA Read，把对应块的版本号一次拉回来核对，省得逐块多跑几百次 RTT。</li>
 <li>读回来的 <code>(epoch, gen)</code> 没变，B 做完 GPU stream 同步就能直接拿去算；只要对不上（哪怕 A 刚准备复用），就把这一段扔掉，改读 Store 或局部重算。</li>
 </ol>
-<p><img alt="类似 Seqlock 的校验流程：正常读取期间 gen 没变就直接生效；一旦 A 复用前把 gen 加一，B 读完就能查出来并回退。" data-image-component="true" loading="lazy" decoding="async" fetchpriority="auto" width="1360" height="860" src="/_astro/read.DiRIyU5Q_Z1H2neV.webp" ></p>
+<p><img alt="类似 Seqlock 的校验流程：正常读取期间 gen 没变就直接生效；一旦 A 复用前把 gen 加一，B 读完就能查出来并回退。" data-image-component="true" loading="lazy" decoding="async" fetchpriority="auto" width="1360" height="960" src="/_astro/read.DLIP3jSB_Z886mb.webp" ></p>
 <p>这样 A 的调度循环基本不用管这些读请求，没有 RPC 排队，B 半路取消或崩了也不会锁死 A 的显存。另外在 vLLM v1 里，<code>BlockPool</code> 是由 EngineCore 统一管逻辑块的，多卡 TP 下也只需要维护和校验一份 <code>gen[]</code>。</p>
 <p>当然这么做也有短板：高峰期 A 显存快打满、淘汰很快时，传到一半被覆写就白费了 RDMA 带宽；另外要是七八个子 Agent 同时来读 A 的同一段前缀，A 自己不知道这块很热，本地 LRU 照样会把它淘汰掉。遇到这两种情况，我打算是可以在目录层那去加比如以下两层保护：</p>
 <ul>
@@ -78,7 +78,7 @@
 <li>全读对端 A：3 GiB 读 <code>120 ms</code> + 2K 重算（假设 <code>50 ms</code>）= <code>170 ms</code>；排队超过 <code>32.5 ms</code> 就不如纯 Store。</li>
 <li>并行拼装（Store 20K + 对端 4K）：对端只读 0.5 GiB（<code>20 ms</code>），和 Store 并行总耗时 <code>max(62.5, 20 + 排队) + 50 ms</code>。排队在 <code>42.5 ms</code> 内全被 Store 盖住，总耗时就是 <code>112.5 ms</code>；超过 <code>132.5 ms</code> 才不如纯 Store。</li>
 </ul>
-<p><img alt="算例中，并行拼装（Store 20K + 对端 4K）最低 112.5 ms，42.5 ms 以内的排队时间都被 Store 盖住了，直到 132.5 ms 才不如仅读 Store。" data-image-component="true" loading="lazy" decoding="async" fetchpriority="auto" width="1360" height="820" src="/_astro/threshold.BHH52WDp_Z1RKjnv.webp" ></p>
+<p><img alt="算例中，并行拼装（Store 20K + 对端 4K）最低 112.5 ms，42.5 ms 以内的排队时间都被 Store 盖住了，直到 132.5 ms 才不如仅读 Store。" data-image-component="true" loading="lazy" decoding="async" fetchpriority="auto" width="1360" height="928" src="/_astro/threshold.B-lQlgxg_ZmwqiX.webp" ></p>
 <p>后面会在同构 TP、全注意力模型上跑实测，参考 <a href="https://vllm.ai/blog/2026-09-08-vllm-agentx" rel="noopener noreferrer" target="_blank">vLLM × AgentX</a> 和 <a href="https://github.com/vllm-project/vllm/issues/64295" rel="noopener noreferrer" target="_blank">RFC #64295</a>，用 <a href="https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126-256k" rel="noopener noreferrer" target="_blank">Weka 轨迹</a>做固定并发会话的 closed-loop 回放。对照跑四组：粘性路由本地 HBM、主线 Store、全读对端和并行拼装，另外再把主机内存调小测一轮。除了总吞吐和 TTFT（P50/P90/P99），也会一起看源端 A 的 Decode P99 ITL、各层命中占比、Store 写流量降了多少，以及显存用到 70–85% 和 95%+ 时的 <code>gen</code> 冲突率和跳过对端的次数。</p>
 <p>故障测试会故意在传输中途覆盖 A 的 7 号块，再混着半路取消和 A 重启一起测，同时打开主线的 <code>enable_kv_checksum</code>，核对输出跟本地冷算一致。代码准备按 <code>MooncakeStoreConnector</code> 的分段加载、轻量软状态目录和 Transfer Engine 批量校验这三块分开实现，方便后面直接给上游提 PR。</p><div class="not-prose mt-16"><script src="https://giscus.app/client.js" data-repo="CAICAIIs/caicaiis.cc-releases" data-repo-id="R_kgDOQvu4gg" data-category="General" data-category-id="DIC_kwDOQvu4gs4C0Tv0" data-mapping="pathname" data-strict="0" data-reactions-enabled="1" data-emit-metadata="0" data-input-position="bottom" data-theme="preferred_color_scheme" data-lang="zh-CN" crossorigin="anonymous" async></script></div> </article> <div class="article-toc-restore-rail"> <button id="articleTocRestore" type="button" class="article-toc-restore" data-toc-toggle aria-controls="articleTocNav" aria-expanded="false" aria-label="展开目录" title="展开目录" hidden> <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"> <rect x="3" y="4" width="18" height="16" rx="1.5"></rect> <path d="M15 4v16"></path> <path d="m12 9-3 3 3 3"></path> </svg> <span>目录</span> </button> </div> </div> <script>
         try {
