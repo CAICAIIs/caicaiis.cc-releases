@@ -1,4 +1,75 @@
-<?xml version="1.0" encoding="UTF-8"?><rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel><title>CAICAIIs</title><description>愚者在月影之中怀抱虚妄</description><link>https://caicaiis.cc</link><item><title>基于 Mooncake 和 vLLM 的多级 KV Cache 池设计笔记</title><link>https://caicaiis.cc/7/agentic-kv-cache-pool</link><guid>10-70</guid><description>记一下怎么用无租约单边 RDMA 和轻量软状态目录，把 Mooncake 和 vLLM 里的 HBM、DRAM 和 SSD 接成一个分级缓存池。</description><pubDate>Sun, 20 Dec 2026 10:00:00 GMT</pubDate><content:encoded>&lt;p&gt;最近在看魔搭 AI 公开赛的 &lt;a href=&quot;https://modelscope.cn/active/AIHT2027?topic=3.4&quot;&gt;3.4「加速 agentic 负载推理的分布式多级 KV cache 池」&lt;/a&gt;。然后这道题要把跨节点的 HBM、DRAM 和 SSD 去串成一个 KV Cache 池，要跑通跨请求复用，然后再验证缓存放在哪一层、什么时候淘汰、要不要提前搬呢，还有就是这些会不会拖慢正常的推理。&lt;/p&gt;
+<?xml version="1.0" encoding="UTF-8"?><rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel><title>CAICAIIs</title><description>愚者在月影之中怀抱虚妄</description><link>https://caicaiis.cc</link><item><title>多副本 KV Cache 实测笔记</title><link>https://caicaiis.cc/8/multi-replica-kv-cache</link><guid>10-80</guid><description>在 8 张 H20 上用 PegaInfer 测了多副本 KV Cache 的几种常见路由策略、热点复制、混部干扰和 Host L2 卸载，记一下数据和踩到的坑。</description><pubDate>Mon, 21 Dec 2026 00:00:00 GMT</pubDate><content:encoded>&lt;p&gt;最近在看多副本 KV Cache 的调度和存储问题。单卡上开 Prefix Cache 已经很常见，但服务扩到多张卡、前面挂上负载均衡以后，请求往哪张卡发、热点前缀留几份、长短请求混跑会不会互相拖慢、显存装不下怎么处理。正好用一台空闲的 8×H20 试试下效果，通过实践学习下，我用 Rust + CUDA 写的推理引擎 &lt;a href=&quot;https://pegainfer.org/&quot;&gt;PegaInfer&lt;/a&gt; 拉起 8 个独立的 &lt;code&gt;Qwen3-4B&lt;/code&gt; 实例，尝试把几种常见场景去跑一遍，记一下数据和看看会遇到啥问题。&lt;/p&gt;
+&lt;blockquote&gt;
+&lt;p&gt;&lt;strong&gt;TL;DR&lt;/strong&gt;&lt;/p&gt;
+&lt;ol&gt;
+&lt;li&gt;在 8×H20 上用 &lt;a href=&quot;https://pegainfer.org/&quot;&gt;PegaInfer&lt;/a&gt; 拉起 8 个独立 &lt;code&gt;Qwen3-4B&lt;/code&gt; 副本，先测了多副本下普通轮询和 KV 感知路由的差距：加上 KV 路由后，首字中位数从 792.2 ms 降到 33.7 ms（降低 95.7%）。&lt;/li&gt;
+&lt;li&gt;对比了轮询、前缀哈希、队列差阈值和 &lt;code&gt;Cost-Model&lt;/code&gt; 四种路由，顺带看了热点突发时一份 KV 该存几份，以及长输入和长输出混跑为什么会互相拖慢。&lt;/li&gt;
+&lt;li&gt;最后压低每卡显存，测了 PegaInfer 内置的 &lt;code&gt;--kv-offload&lt;/code&gt;（底层基于 &lt;code&gt;pegaflow&lt;/code&gt; 主机内存 L2 卸载），稳态首字从 767.6 ms 降到 93.7 ms（降低 87.8%），再聊聊单靠路由兜不住之后为什么会往 P/D 分离和分布式 KV 池走。&lt;/li&gt;
+&lt;/ol&gt;
+&lt;/blockquote&gt;
+&lt;p&gt;&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/8/multi-replica-kv-cache/attachments/arch.png&quot; alt=&quot;每张卡各自管一份本地 HBM 前缀缓存，前面由 KV 感知路由器决定哪些前缀独享分片、哪些热点前缀在多张卡上各存一份。&quot;&gt;&lt;/p&gt;
+&lt;h2&gt;什么是多副本 KV Cache&lt;/h2&gt;
+&lt;p&gt;单卡部署时，Prefix Cache 做的事情或者说原理也很简单：模型把算过的历史前缀 KV 留在显存（HBM）的前缀树里，下一轮带相同前缀的请求进来直接复用，跳过 Prefill 重算。&lt;/p&gt;
+&lt;p&gt;服务扩到多卡多实例（Multi-Replica）时候，每个实例依然各自管着自己的本地 HBM 缓存，但整个集群的 KV 分布就会多出三种变化：&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;strong&gt;分片扩容量&lt;/strong&gt;：不同用户的会话或文档前缀分散在 8 张卡上，合起来能装下接近 8 倍单卡的活跃上下文。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;热点多副本抗并发&lt;/strong&gt;：如果某个公共 System Prompt 或热门文档突然涌来大量并发，只放在 1 张卡上会把这张卡打满，必须允许它在多张卡上各存一份副本分担请求。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;显存满后的下沉&lt;/strong&gt;：当活跃工作集连全集群 HBM 都装不下时，被 LRU 挤出去的冷块可以先异步写到主机内存（Host L2）里，下次回来走 PCIe 拉回，省掉重算。&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;多副本场景下，每张卡各自开着前缀缓存还不够，得靠前面这层 KV 感知路由器（配合底层的卸载或共享存储），在缓存命中、算力均衡和有效显存容量之间做取舍。&lt;/p&gt;
+&lt;p&gt;实测都在同一台 8×H20（每卡 96 GB）上跑：每张卡起一个独立的 PegaInfer 进程，各加载一份 &lt;code&gt;Qwen3-4B (BF16)&lt;/code&gt;；前面挂一个 ai 大人（neon 哥）写的 &lt;code&gt;asyncio&lt;/code&gt; 路由和发压脚本，直接从响应的 &lt;code&gt;cached_tokens&lt;/code&gt; 和各实例的 &lt;code&gt;/metrics&lt;/code&gt; 拿数据。每次换策略前都会重启全部进程清缓存，固定输出长度和随机种子（&lt;code&gt;temperature=0&lt;/code&gt;、&lt;code&gt;ignore_eos=true&lt;/code&gt;）。&lt;/p&gt;
+&lt;h2&gt;扩到多副本后，普通负载均衡为什么不好使&lt;/h2&gt;
+&lt;p&gt;单卡跑多轮对话时，缓存很好复用，因为所有请求都落在同一张卡上。扩到 8 张卡以后，如果前面还是无状态轮询，同一会话的第 1 轮落在 GPU 0、第 2 轮去了 GPU 1、第 3 轮去了 GPU 2，每张卡只留下一小段，原本 80% 以上的命中率会被打散到接近 1/8。&lt;/p&gt;
+&lt;p&gt;要让多张卡上的缓存真正用起来，前面就还得换上 &lt;strong&gt;KV 感知路由&lt;/strong&gt;：路由器先在内存里去记一份「哪段前缀落在哪张卡」的索引，然后新会话进来挑最闲的卡，后面续聊尽量发回存着它前缀的那张卡（具体的几种路由做法下一节再细比）。&lt;/p&gt;
+&lt;p&gt;那我们先跑一组基础对照，然后看看「只开缓存」「只加卡」和「加卡 + KV 感知路由」差距有多大。这组模拟 24 个并发会话各聊 6 轮，每个会话带 6K 共享前缀、每轮多 128 tokens，输出 64 tokens，按 10 QPS 发压，一共测四组：单卡无缓存、单卡开 Prefix Cache、8 卡无缓存（轮询），以及 8 卡加上 KV 感知路由：&lt;/p&gt;
+&lt;p&gt;&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/8/multi-replica-kv-cache/attachments/baseline.png&quot; alt=&quot;24 个多轮会话在 10 QPS 下的 TTFT P50 对比：8 卡无缓存仍有 792.2 ms，加上多副本 KV 路由后降到 33.7 ms，双 SLO 达标率达到 100%。&quot;&gt;&lt;/p&gt;
+&lt;p&gt;图里最右边一列「双 SLO」是按在线对话体验定的一条及格线：首字 TTFT &amp;lt; 1.5 s、生成 TPOT &amp;lt; 50 ms（每秒至少 20 个 token），每条请求两条同时满足才算过线。&lt;/p&gt;
+&lt;p&gt;单卡根本扛不住 10 QPS：不开缓存时队列一直堆积，首字中位数拉到 38 秒；就算开了 Prefix Cache、把整批总耗时降了 74.9%（94.15 s 降到 23.63 s），首轮冷启动并发单卡还是吃不下，双 SLO 依然是 0%。&lt;/p&gt;
+&lt;p&gt;扩到 8 张卡后，排队确实消掉了，但如果不靠缓存、每条请求都重算 6K 前缀，首字中位数还是停在 792.2 ms，重算也顺带把 TPOT 拖到了 45.8 ms。同样 8 张卡换上 KV 感知路由后，首字直接降到 &lt;strong&gt;33.7 ms（降低 95.7%）&lt;/strong&gt;，TPOT 从 45.8 ms 降到 &lt;strong&gt;5.4 ms（降低 88.3%）&lt;/strong&gt;，&lt;strong&gt;双 SLO 拉到了 100%&lt;/strong&gt;。&lt;/p&gt;
+&lt;p&gt;堆卡能消掉排队，但省不掉重复算前缀的开销，多副本下路由得知道缓存落在哪张卡上。&lt;/p&gt;
+&lt;h2&gt;四种路由策略对比&lt;/h2&gt;
+&lt;p&gt;接下来把并发和上下文拉高一点，模拟多轮 Agent 负载：48 个并发会话各跑 6 轮，带 8K 共享前缀、每轮多 160 tokens，输出 64 tokens，按 14 QPS 发压。8 卡如果每条都全量重算，吞吐上限大概在 9.4 QPS 左右，所以 14 QPS 刚好卡在「不靠缓存扛不住、高命中能扛住」的区间。&lt;/p&gt;
+&lt;p&gt;以下我选了四组策略来去做些对照实验，这组对照主要是按推理网关里常见的演进顺序，从简单到复杂挑的，每一种也基本都是为了补上一种的短板吧：&lt;/p&gt;
+&lt;ol&gt;
+&lt;li&gt;&lt;code&gt;Round-Robin&lt;/code&gt;：传统网关（Nginx / K8s Service）默认的无状态轮询，只管均分请求，拿来做对照基线。&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;Prefix-Hash&lt;/code&gt;：既然轮询会把缓存打散，最先想到的就是按前缀做哈希（类似 Envoy 一致性哈希），固定把同一会话粘到同一张卡，先去保住命中率。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;队列差阈值切换&lt;/strong&gt;（&lt;code&gt;max-min ≥ 3&lt;/code&gt;）：静态哈希不管各卡忙不忙，开源路由器（比如 SGLang Router）里常见的改法是平时查前缀树追命中，一旦最忙和最闲卡的在途请求数差到阈值（这里设 3），就临时切给最闲的卡分担。&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;Cost-Model&lt;/code&gt;：参考 NVIDIA Dynamo KV Router 和 vLLM llm-d 的思路，不是靠拍阈值了，而是直接去把未命中重算时间、当前排队积压和在跑 Decode 的干扰权重统一折算成毫秒，然后去选总代价最低的卡。&lt;/li&gt;
+&lt;/ol&gt;
+&lt;p&gt;&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/8/multi-replica-kv-cache/attachments/routing.png&quot; alt=&quot;48 会话多轮负载在 14 QPS 下的四种路由暖轮次对比：Cost-Model 在保持 40 ms 中位数的同时，将暖轮次 TTFT P99 压到 1.73 s、SLO 做到 96.3%。&quot;&gt;&lt;/p&gt;
+&lt;p&gt;&lt;code&gt;Round-Robin&lt;/code&gt; 毫无悬念直接打爆，SLO 归零。&lt;code&gt;Prefix-Hash&lt;/code&gt; 虽然命中率最高（98.1%），但尾延迟还是压不下来——看了下 8 张卡分到的请求数是 &lt;code&gt;[48, 42, 12, 48, 42, 24, 24, 48]&lt;/code&gt;，哈希撞桶让最忙的卡分到 8 个会话、最闲的只有 2 个，尾延迟全被那几张忙卡拖高了。&lt;/p&gt;
+&lt;p&gt;&lt;strong&gt;队列差阈值切换&lt;/strong&gt;也翻了车，命中率直接掉到 50%。因为 H20 重算一遍 8K 前缀要约 850 ms，而在途差 3 条命中请求的排队也就几十毫秒，阈值写小了，路由器&lt;strong&gt;为了省几十毫秒排队反复切卡，反手丢掉几百毫秒的缓存&lt;/strong&gt;。&lt;/p&gt;
+&lt;p&gt;换成 &lt;code&gt;Cost-Model&lt;/code&gt; 把重算和排队统一按毫秒算总账以后，8 张卡分得很匀（每卡 33–40 条），后面续聊除非原卡真的堵住否则不乱切，全量 TTFT P99 相比静态哈希从 &lt;strong&gt;3.84 s 降到 2.06 s（降低 46.5%）&lt;/strong&gt;，暖轮次 SLO 做到 &lt;strong&gt;96.3%&lt;/strong&gt;。&lt;/p&gt;
+&lt;h2&gt;热点倾斜时，一份 KV 该存几份&lt;/h2&gt;
+&lt;p&gt;前面 48 个会话的热度是均匀的，实际业务里更常碰到流量倾斜——少数一两个热门 Agent 模板或公共文档突然吃掉大半流量，然后同时还有一批长尾会话在跑。然后呢这时候就得去决定看看：同一个热点前缀，在 8 张卡上到底该留几份。&lt;/p&gt;
+&lt;p&gt;我们为了看到显存紧张时的淘汰行为，故意把每张 H20 的缓存预算压紧（单卡 37.5K tokens，大概只能装下三四条长前缀）。流量按「六成热点 + 四成长尾」混发 250 条，中段带一波并发突发：六成请求全共用同一份 12K 的热门前缀，另外四成是 20 个不同用户的 8K 长尾会话（合起来 160K tokens）。&lt;/p&gt;
+&lt;p&gt;接着测热点副本上限的三种做法：&lt;code&gt;k=1&lt;/code&gt;（只放 1 张卡）、&lt;code&gt;k=3&lt;/code&gt;（原卡排不过来时往空闲卡分流，最多留 3 份）和 &lt;code&gt;k=8&lt;/code&gt;（直接按最小负载平摊到 8 张卡）：&lt;/p&gt;
+&lt;p&gt;&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/8/multi-replica-kv-cache/attachments/hotspot.png&quot; alt=&quot;紧显存池下热点副本数 k=1、k=3、k=8 的 8 卡落点与指标对比：k=3 将热点 P99 从 64.8 s 降到 7.07 s，同时长尾 SLO 保住 90%。&quot;&gt;&lt;/p&gt;
+&lt;p&gt;&lt;code&gt;k=1&lt;/code&gt; 把 150 条热点全压在 GPU 6 一张卡上，热点 P99 直接飙到 64.8 s；另一个极端 &lt;code&gt;k=8&lt;/code&gt; 虽然把热点 P99 压到 6.76 s，但同一份 12K 热点每张卡都占了一份空间，顺带把长尾会话也打散，20 个长尾前缀不断被挤出显存，长尾 SLO 从 99% 掉到 60%。&lt;/p&gt;
+&lt;p&gt;折中选 &lt;code&gt;k=3&lt;/code&gt; 以后，热点排队上来最多只扩到 3 张卡（G0、G2、G4 各 50 条），&lt;strong&gt;热点 P99 相比 &lt;code&gt;k=1&lt;/code&gt; 降了 89.1%（64.8 s 降到 7.07 s）&lt;/strong&gt;，另外 5 张卡留给长尾会话，&lt;strong&gt;长尾 SLO 保在 90%&lt;/strong&gt;。热点既不能死守 1 份，也不能放任复制到全部 8 张卡，按并发设个副本上限就会更稳妥点。&lt;/p&gt;
+&lt;h2&gt;混部流量下的 Prefill-Decode 干扰&lt;/h2&gt;
+&lt;p&gt;实际集群很少只跑单一长度的请求，常见的是短输入长输出（对话、长思考推理）和长输入短输出（长文档问答、工具调用汇总）混在一起，而且经常共用同一套基础 System Prompt。&lt;/p&gt;
+&lt;p&gt;这组在 8×H20 上按 12 QPS 混发 240 条请求，两类流量共用 2 个基础前缀：65% 是短输入长输出（输入几百 token、输出 320 tokens），35% 是长输入短输出（输入 16.5K、只吐 48 tokens）。&lt;/p&gt;
+&lt;p&gt;分别对比三种策略下长输出（Decode）和长输入（Prefill）的表现：&lt;code&gt;Cache-First&lt;/code&gt;（纯按最长前缀匹配，哪张卡命中多就发给哪张）、&lt;code&gt;Least-Inflight&lt;/code&gt;（不管缓存，哪张卡在途请求最少就发给哪张），以及前面用过的 &lt;code&gt;Cost-Model&lt;/code&gt;（同时把未命中重算、排队和同卡 Decode 干扰折算进代价）：&lt;/p&gt;
+&lt;p&gt;&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/8/multi-replica-kv-cache/attachments/mixed-pd.png&quot; alt=&quot;三种策略在混部流量下的实测对比：Cache-First 把请求全挤进 2 张卡导致两头崩，Cost-Model 让长输出 100% 达标且把长输入首字 P99 再降 43.5%。&quot;&gt;&lt;/p&gt;
+&lt;p&gt;&lt;code&gt;Cache-First&lt;/code&gt; 这里翻车最明显：&lt;strong&gt;命中率最高（83.2%），双 SLO 却是 0%&lt;/strong&gt;。因为两类请求共用基础前缀，路由把全部 240 条请求都塞进了有缓存的 2 张卡，剩下 6 张卡全程空转；在 Continuous Batching 里长 Prefill 一进来就会堵住同卡的 Decode，长输出 TPOT P99 涨到 94.9 ms。&lt;/p&gt;
+&lt;p&gt;&lt;code&gt;Least-Inflight&lt;/code&gt; 把请求平摊到 8 张卡，长输出稳了不少，但长输入缓存被打散，Prefill P99 仍有 4.06 s。&lt;code&gt;Cost-Model&lt;/code&gt; 给正在跑长输出的卡加上干扰惩罚后，短输入直接去空闲卡、长输入避开满载 Decode 卡，最终 &lt;strong&gt;156 条长输出 100% 达标&lt;/strong&gt;（TPOT P99 19.3 ms），Prefill P99 相比 &lt;code&gt;Least-Inflight&lt;/code&gt; &lt;strong&gt;再降 43.5% 到 2.29 s&lt;/strong&gt;，整体 SLO 94.2%。&lt;/p&gt;
+&lt;p&gt;顺手还看了下单步最大字间延迟 &lt;code&gt;max_itl_p95&lt;/code&gt;，就算用了 &lt;code&gt;Cost-Model&lt;/code&gt;，这个数还是在 194 ms 左右。只要 Prefill 和 Decode 还在同一张卡上跑，开了 Chunked Prefill，算一个长 chunk 还是会让同卡的 Decode 顿一下。路由能把干扰压低，&lt;strong&gt;想彻底隔开还是得做 P/D 分离&lt;/strong&gt;。&lt;/p&gt;
+&lt;h2&gt;显存装不下时：Host L2 Offload 实测&lt;/h2&gt;
+&lt;p&gt;前面几组都在 GPU HBM 里测。如果多租户活跃前缀的总大小超过全集群 HBM 总容量，路由分片再均匀，每张卡本地的 LRU 还是会把老前缀淘汰掉。&lt;/p&gt;
+&lt;p&gt;这组同样把每卡显存缓存压在 37.5K tokens，放 48 个 8K 租户均匀分到 8 张卡——每张卡分到 6 个租户（共 48K），刚好装不下，按 6 QPS 循环跑 5 轮，保证每个租户下一轮回来时上一轮的显存块已经被挤出去。对比纯 HBM 和开启 PegaInfer 的 &lt;code&gt;--kv-offload&lt;/code&gt;（把淘汰出来的冷块异步存进主机内存）：&lt;/p&gt;
+&lt;p&gt;&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/8/multi-replica-kv-cache/attachments/offload.png&quot; alt=&quot;紧 HBM 下 5 轮滚动访问实测：纯 HBM 稳态命中率归零（767.6 ms），开启 Host L2 Offload 后稳态命中 99.2%，TTFT P50 降到 93.7 ms。&quot;&gt;&lt;/p&gt;
+&lt;p&gt;5 轮滚动访问里，Round 0 是冷启动；从 Round 1 到 Round 4，纯 HBM 每轮都被顶掉，稳态命中率归零，每次都要重新算一遍 8K 前缀（TTFT P50 停在 767.6 ms）。打开 &lt;code&gt;--kv-offload&lt;/code&gt; 后，4 轮稳态共 153.6 万 tokens 全部从主机内存走 PCIe 拉回（&lt;code&gt;HBM_hits = 0&lt;/code&gt;），&lt;strong&gt;稳态命中率回到 99.2%，首字中位数降到 93.7 ms（降低 87.8%）&lt;/strong&gt;，正好落在本地 HBM 命中（19 ms）和冷算之间。GPU 省掉大量重算后，稳态平均 TPOT 也从 8.05 ms 降到 &lt;strong&gt;4.91 ms（降低 39.0%）&lt;/strong&gt;。&lt;/p&gt;
+&lt;p&gt;然后呢跑这组时还踩了个配置坑。一开始给每卡配了 &lt;code&gt;--kv-offload-host-gib 8&lt;/code&gt;，跑完发现 L2 命中还是 0。翻启动日志才看到，这台 8 卡机是双 NUMA 架构，&lt;code&gt;pegaflow&lt;/code&gt; 按 NUMA 节点把主机池均分成了每节点 4 GiB；单卡 6 个 8K 租户算下来要占 6.75 GiB（&lt;code&gt;Qwen3-4B&lt;/code&gt; 每 token KV 约 144 KiB，一条 8K 大概 1.125 GiB），超过单 NUMA 池容量，L2 里也照样循环淘汰。把每卡主机池调到 32 GiB（单 NUMA 16 GiB）后，L2 命中率立刻回到 99.2%。配主机内存卸载时，&lt;strong&gt;工作集得按单 NUMA 节点的容量算&lt;/strong&gt;，只看整机总量就容易踩坑啦。&lt;/p&gt;
+&lt;h2&gt;往后怎么演进&lt;/h2&gt;
+&lt;p&gt;顺着这五组数据往后看，多副本 KV Cache 的演进大致就是图 6 底下画的三步：&lt;/p&gt;
+&lt;ol&gt;
+&lt;li&gt;&lt;strong&gt;本地 HBM 路由&lt;/strong&gt;：KV 留在各卡本地显存里，靠路由器把请求送到有缓存的卡上，热点再配个副本上限。改动最小，但算力调度和缓存位置绑在一起，遇到极端热点和混部干扰总得做取舍。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;单机分层卸载（HBM → DRAM / SSD）&lt;/strong&gt;：显存装不下时，用主机内存和本地 SSD 接住被淘汰的冷块，把全量重算换成耗时低 87.8% 的 PCIe 拉回，把单机缓存容量先撑大。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;分布式共享 KV 池 + P/D 分离&lt;/strong&gt;：把跨节点的 DRAM、SSD 甚至对端显存通过 RDMA 接成统一缓存池（比如 &lt;a href=&quot;https://github.com/kvcache-ai/Mooncake&quot;&gt;Mooncake&lt;/a&gt; 或 Pegaflow P2P），再把 Prefill 和 Decode 拆到不同机器上。到这一步，调度器只管找空闲卡，KV 按需跨网拉取，缓存位置和算力调度才算彻底分开。&lt;/li&gt;
+&lt;/ol&gt;
+&lt;p&gt;实际用的时候也没必要一步到位，先把 &lt;code&gt;Cost-Model&lt;/code&gt; 路由和热点副本上限接上，看到 HBM 淘汰变多再开 Host L2 Offload，等规模上来、混部干扰压不住了，再往 P/D 分离和分布式 KV 池走就行。&lt;/p&gt;
+</content:encoded><category>推理系统</category></item><item><title>基于 Mooncake 和 vLLM 的多级 KV Cache 池设计笔记</title><link>https://caicaiis.cc/7/agentic-kv-cache-pool</link><guid>10-70</guid><description>记一下怎么用无租约单边 RDMA 和轻量软状态目录，把 Mooncake 和 vLLM 里的 HBM、DRAM 和 SSD 接成一个分级缓存池。</description><pubDate>Sun, 20 Dec 2026 10:00:00 GMT</pubDate><content:encoded>&lt;p&gt;最近在看魔搭 AI 公开赛的 &lt;a href=&quot;https://modelscope.cn/active/AIHT2027?topic=3.4&quot;&gt;3.4「加速 agentic 负载推理的分布式多级 KV cache 池」&lt;/a&gt;。然后这道题要把跨节点的 HBM、DRAM 和 SSD 去串成一个 KV Cache 池，要跑通跨请求复用，然后再验证缓存放在哪一层、什么时候淘汰、要不要提前搬呢，还有就是这些会不会拖慢正常的推理。&lt;/p&gt;
 &lt;blockquote&gt;
 &lt;p&gt;&lt;strong&gt;TL;DR：打算分三步做这个课题&lt;/strong&gt;&lt;/p&gt;
 &lt;ol&gt;
@@ -987,184 +1058,4 @@ MaxElapsedTime: 0       // 永不超时，持续重试
 &lt;h2&gt;题外话&lt;/h2&gt;
 &lt;p&gt;虽然我这篇文章是以讲这么个技术为主，但是我更希望大家能够在遇到具体的场景问题时候再去探索调研有哪些合适的技术方案，而不推荐为了用而用。&lt;/p&gt;
 &lt;p&gt;还有，如果愿意的话，欢迎一起来贡献我们 &lt;a href=&quot;https://github.com/apache/dubbo-go&quot;&gt;apache/dubbo-go&lt;/a&gt; 项目！&lt;/p&gt;
-</content:encoded><category>开源经验</category></item><item><title>2025 年度总结</title><link>https://caicaiis.cc/2/summary</link><guid>10-50</guid><description>兜兜转转又一年</description><pubDate>Wed, 31 Dec 2025 00:00:00 GMT</pubDate><content:encoded>&lt;p&gt;&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/nijika.jpg&quot; alt=&quot;alt text&quot;&gt;
-兜兜转转又一年&lt;/p&gt;
-&lt;p&gt;在 2025 年的尾声我又再次重建了 blog，虽然已经快数不清自己已经整过多少个 blog 了，但希望能坚持产出，在这个互联网的小角落中多留下自己的思考。&lt;/p&gt;
-&lt;p&gt;由于自己在今年大部分时间都是没有什么记录的习惯，所以现在回顾一年的渠道只剩下了翻相册（虽然相册也没有经过良好的整理就是了）以及查看 QQ空间 的一些碎片，悲&lt;/p&gt;
-&lt;h2&gt;🌿 记忆碎片&lt;/h2&gt;
-&lt;h3&gt;“每周总结”的结束&lt;/h3&gt;
-&lt;p&gt;早期是我 QQ 好友并且没屏蔽我说说的朋友们可能会知道，我之前很喜欢把自己每周的学习总结发到 QQ动态 上，这个习惯我成功坚持了一年，并且在刚好一周年（11月/24日）当天凌晨终结了这个习惯。
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/summary.jpg&quot; alt=&quot;alt text&quot;&gt;
-以上是我其中一期，可以看出我还是个分享欲极强的人。&lt;/p&gt;
-&lt;p&gt;为何不继续下呢？先从这个的起始讲起，24 年那时候我还是个大一学生，我其实也并不算贪玩，但是以我现在的视角看过去自己当时大多时候还是东学西学，全凭感觉学习没有明确的目标，就算有小目标也不知道怎么走。大多时候都是自己在瞎摸索，加之自己当时不习惯请教学长学姐各种大佬们因此走了很多弯路，极端点也可以说自己大一的学习时间几乎都浪费了。&lt;/p&gt;
-&lt;p&gt;当时开始写总结是因为我觉得这样一来我可以直观看到自己一周的学习情况，而不是觉得自己又虚度过了一周，二来是觉得能被大佬们看到能给我点指导，三来是适当满足自己分享欲。&lt;/p&gt;
-&lt;p&gt;这是一个无形的压力，会催促自己一周内多学点。但是逐渐逐渐，发现自己对这个的态度却转变成了一种每周任务般的事情，明明学习可以是一件很享受的事情。所以觉得这是逐渐背离了初心导致我放弃了这一个形式。&lt;/p&gt;
-&lt;p&gt;如今自己已经明确了以后要走的方向，并且逐渐学会怎么更好的和别人交流、请教，同辈们的进步也会督促自己努力追上他们，努力后所达成的结果也能分享出来满足分享欲，这已经形成了闭环，既然有更良性的方式又何必拘于以前的形式。再者自己如今也还是会总结在私人文档上，不过更加随意，内容更加丰富，在自己记录和思考的私人空间，不再公开出来罢了。&lt;/p&gt;
-&lt;h2&gt;新的开源社区&lt;/h2&gt;
-&lt;p&gt;加入新的开源社区纯属偶然。&lt;/p&gt;
-&lt;p&gt;因为有群友是 Apache/dubbo 项目的 committer，所以我也对这个项目产生了兴趣。我也曾尝试贡献，但是那个项目的 issue 和现存 pr 量让我望而却步，而且没有前辈带带不知道从哪开始，便逐渐失去热情。&lt;/p&gt;
-&lt;p&gt;而遇到如今的 dubbogo 社区也是偶然发现这个项目，虽然它体量没 dubbo java 那边大，但是 issue 数量不算多，而且 pr 处理的也很快且严谨。而我当时也是纯在各种开源项目打野，在 dubbo-go 项目中发现了些 todo 然后挑比较简单的顺手解决了。同时也被 committer 拉进了社区开发群，当时就感受到了社区的热情。&lt;/p&gt;
-&lt;p&gt;在我们社区每周周末都会有周会，也有个类似组会的会，前者是主要讨论项目进展以及有没有人主动领取任务（像冒险者公会那样），或者处理剩下的 pr，后者是挨个点名在会上的成员，大概说说自己这一周在项目任务处理情况，是否需要帮助或者有要和社区讨论的地方。无论是社区的 ld 或者一些厉害的 committer 前辈，我都能看出他们对项目的热情，并且愿意给我指导，自己参与贡献也能锻炼各方面能力，百利无一害所以便决定长期呆在这个社区里发展。&lt;/p&gt;
-&lt;p&gt;自己在项目的学习过程中也并不是一帆风顺，刚开始自己不熟悉项目，不知道从哪看起合适，没有章法的硬看源代码，并且试图把每个方法的具体实现看懂，还沉迷于做些脏活累活来满足自己。这个过程持续也比较长一段时间，究其根本就是自己当时学习项目经验不足还不习惯请教前辈们，他们一定比我更熟悉项目，也踩过很多坑，寻求帮助确实可以助我更快的适应项目。所以我发现这个问题后，主动加了一位前辈发了一段话表述自己的情况，也得到了好的回应。也是在那之后逐渐懂得请教他人，这也是团队合作中比较重要的部分。&lt;/p&gt;
-&lt;p&gt;在项目贡献方面，自己也还并没有做多少有比较大意义的活，在这个这么好的平台，不多花时间做点大点的贡献有点可惜，所以在新的一年还是想继续贡献，勇敢接些大的 feature 类任务挑战自己，加油回报社区。&lt;/p&gt;
-&lt;h2&gt;多记录，勤思考&lt;/h2&gt;
-&lt;p&gt;正如前文所说，自己之前并没有记录的习惯，以前尝试搭的 blog 也因为自己不是很满意没有热情而没有推下去。并且 notion、 obsidian 等我也尝试用过，也是没有什么想记录的。但是在各种群友的交流下，也是形成了适合自己的记录方式，而现在用的知识管理系统是群友推荐的 siyuan。当时很快便上手了，并且支持项目也充了会员，不知为何反而 siyuan 这种能让我更有动力去记各种东西。
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/siyuan.png&quot; alt=&quot;alt text&quot;&gt;
-后面还会记更多东西，然后不断更新迭代文档，一些文档觉得更新到了合适的程度便会再完善点发到 blog 上来，不止计算机学习方面，觉得有趣的我都可能会发。&lt;/p&gt;
-&lt;h2&gt;新搭档与老战友&lt;/h2&gt;
-&lt;p&gt;&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/macbook.jpg&quot; alt=&quot;alt text&quot;&gt;
-如图（随手拍的，拍的并不好看hhh），今年入手了人生第一台 macbook ，二手平台上淘的，价格还行。这 blog 我也是用 macbook 搭建的，以及这篇博文也是。所以我现在也算是熟悉了 macbook 的使用，当然这个新搭档也还有很多地方可以开发。&lt;/p&gt;
-&lt;p&gt;能快速熟练使用是要感谢社团那些伙伴们，他们教的我如何使用，传我各种 app 以及告诉我些常用的快捷键，告诉我如何快速上手。当然我入手 macbook 还有个原因就是看到社团好几位伙伴也在用，我就有点心动。而如今自己很多编码环境都搭在了这 macbook 上，goland、 idea 等在这上面使用体验还挺不错的。&lt;/p&gt;
-&lt;p&gt;&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/r9000p.jpg&quot; alt=&quot;alt text&quot;&gt;
-老战友是指我这台 r9000p 可以看出已经很有岁月的痕迹了，不过是我平常很少清理他（因为有点重，所以懒得动），不过外表怎样无所谓了。现在这台上面是装了 win11，在 win11 上也装了 wsl，偶尔也会用这台编码，毕竟连着大屏幕以及键鼠还是爽的。不过主要用途还是看番和打游戏，每天饭点都会有点仪式感的清理桌面然后用这台看番，游戏更不用说了好歹也是游戏本。&lt;/p&gt;
-&lt;p&gt;虽然 macbook 能远控这台游戏本，不过真要玩一些大点的游戏还是不太方便，延迟是一方面设备也是一方面，虽然也可以试着连上手柄然后远控玩些适配手柄的游戏，不过感觉还是不够滋味，所以就分工明确了。等何时脱离了学校再在体验上下功夫，现在就安于现状就好了。&lt;/p&gt;
-&lt;h2&gt;年度最佳&lt;/h2&gt;
-&lt;h3&gt;🍿影视&lt;/h3&gt;
-&lt;p&gt;今年没有具体数自己看了几部动漫几场电影，不过给年度最佳还是能评出来的！&lt;/p&gt;
-&lt;h4&gt;CAICAII 年度番剧：《时光流逝，饭菜依旧美味》&lt;/h4&gt;
-&lt;p&gt;&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/rice.jpg&quot; alt=&quot;alt text&quot;&gt;
-一部讲述五位的女大学生在刚进入大学时候，无意间成立了食文化研究社，并在吃吃喝喝、欢声笑语中逐渐加深友情的暖心日常喜剧。整体节奏较缓，其主线“做菜”方面也不含糊，所以不仅能看到几位可爱的女孩子们的欢乐日常观看，也能欣赏制作组所呈现的美味饭菜，而我每次也都是在饭点边吃饭边看番，非常下饭&lt;/p&gt;
-&lt;p&gt;虽然也会有几集表现的经费有所不足，但是制作组也靠自己的表现形式圆满呈现性格鲜明的吃货五人组，与那满满当当的青春味道。尤其是想推荐它的片尾曲《味噌汁とバター（味增汤和黄油）》，正如这首曲里所说的“一旦我们习以为常于幸福，我们会期盼再度感受幸福”，我也想着能有很多部像这样的番陪我度过无数的饭点，或者再演个千集也不是不可以口牙。&lt;/p&gt;
-&lt;p&gt;除此之外还有《金牌得主》、《琉璃的宝石》、《赛马娘 芦毛灰姑娘》还有《我怎么可能成为你的恋人，不行不行！（※不是不可能！？）》等还有好几部就不一一列举了，续作方面更是多的多，也都非常喜欢。&lt;/p&gt;
-&lt;p&gt;当然我也不会忘记年初还有部番叫：《BanG Dream! Ave Mujica》
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/mujica.jpg&quot; alt=&quot;alt text&quot;&gt;&lt;/p&gt;
-&lt;h4&gt;CAICAII 年度电影：《孤独摇滚！》剧场版&lt;/h4&gt;
-&lt;p&gt;&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/rock.jpg&quot; alt=&quot;alt text&quot;&gt;
-众所周知，我是非常喜欢《孤独摇滚》这一 IP，所以选这个也不算奇怪。&lt;/p&gt;
-&lt;p&gt;不过主要还是我今年看的电影并不多，只看了如《机动战士Gundam GQuuuuuuX》、《疯狂动物城2》等，屈指可数，所以明年争取多看点电影！&lt;/p&gt;
-&lt;h3&gt;📚图书&lt;/h3&gt;
-&lt;h4&gt;CAICAII 年度图书：《哲学问题》&lt;/h4&gt;
-&lt;p&gt;&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/philosophy.jpg&quot; alt=&quot;alt text&quot;&gt;
-这本书从一些人们或许从未思考过的问题切入，然后逐渐引入和开展对罗素自己或者他所赞同的观点进行分析。其中还有引入很多有趣的例子，整体行文并不枯燥。&lt;/p&gt;
-&lt;p&gt;多思考，我们的心灵是自由的，我们正朝着成为‘宇宙公民’的目标前行。&lt;/p&gt;
-&lt;p&gt;今年还看了《科学哲学》、《夜莺与玫瑰》等书，总数并不算多，争取明年多看几本，下次年度总结在这一栏列的再丰富且详细点。&lt;/p&gt;
-&lt;h3&gt;🎮游戏&lt;/h3&gt;
-&lt;h4&gt;CAICAII 年度游戏：《樱之诗》/《樱之刻》&lt;/h4&gt;
-&lt;p&gt;（此处年度游戏是指 CAICAII 于 25 年接触的新游戏，而不是 25 年新出的游戏）
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/sakura.jpg&quot; alt=&quot;alt text&quot;&gt;
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/time.jpg&quot; alt=&quot;alt text&quot;&gt;
-十年樱诗，百年樱刻。两部作品我都无比喜欢，喜欢樱之诗的美，喜欢樱之刻的燃。&lt;/p&gt;
-&lt;p&gt;之所以两部都写而不是挑其中一部的原因是个人认为樱之诗有着不完整的结局，而加上樱之刻主线才比较完整。虽整体来看大故事有所欠缺，但是切成很多个小故事各个又是描绘的非常精彩。无论是健一郎的篇章，还是夏目圭的过去，还是插在其中的许多日常情节，都有着很美的氛围。&lt;/p&gt;
-&lt;p&gt;无论是美术，还是剧情这游戏都做的很好，而音乐方面我更是喜欢，今年的年度歌曲便是游戏 OST 之一《舞い上がる因果交流のひかり》，而且这两部的 op 我也一直都很喜欢听
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/song.jpg&quot; alt=&quot;alt text&quot;&gt;&lt;/p&gt;
-&lt;h2&gt;其他一些值得一提的事&lt;/h2&gt;
-&lt;h3&gt;✈️旅游&lt;/h3&gt;
-&lt;p&gt;今年也是去了很多地方旅游&lt;/p&gt;
-&lt;h4&gt;&lt;em&gt;回家&lt;/em&gt;&lt;/h4&gt;
-&lt;p&gt;也不算旅游，但作为身常在异乡的大学生还是倒也可以说是旅行。&lt;/p&gt;
-&lt;p&gt;印象最深的便是今年的寒假回家时候也是一次性尝试了各种交通工具一条龙服务：
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/return.jpg&quot; alt=&quot;alt text&quot;&gt;
-在老家也不是一直宅着，也有出门去逛，比如新年时候就带着外公和表弟一起去了不远的铜鼓岭逛了一趟，还能听到外公分享自己以前的各种往事
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/tongguling.jpg&quot; alt=&quot;alt text&quot;&gt;
-并不算多大的山⛰️呢，不过给外公拍了很多照片挺有趣的。&lt;/p&gt;
-&lt;h4&gt;&lt;em&gt;深圳和广州&lt;/em&gt;&lt;/h4&gt;
-&lt;p&gt;当初暑假突发奇想想着回家前先顺路去深圳和广州玩一圈，虽然之前也来过了，算是故地重游不过是自己单人出游所以比较随心所欲。&lt;/p&gt;
-&lt;p&gt;在深圳还能被许久不见的老哥请一顿饭
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/brother.jpg&quot; alt=&quot;alt text&quot;&gt;
-还有去哈工深和网友面基，坐在他小电驴后座很快就逛完了校园一圈
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/hgs.jpg&quot; alt=&quot;alt text&quot;&gt;
-在广州也是去住的上一次来的同个酒店，依然在北京路那，不远就能吃些甜品。然后在广州依旧是和各个网友面基，去了大学城，也去了华工另个校区，还进行食堂的试吃
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/hlg.jpg&quot; alt=&quot;alt text&quot;&gt;&lt;/p&gt;
-&lt;h4&gt;&lt;em&gt;南京&lt;/em&gt;&lt;/h4&gt;
-&lt;p&gt;劳动节有段小假期，所以和同届朋友还有学长一起去了趟南京游玩，还在南京与我那最好的哥们会面，一起看电影和吃饭
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/bocchi.jpg&quot; alt=&quot;alt text&quot;&gt;
-是的当时也是看的孤独摇滚剧场版&lt;/p&gt;
-&lt;p&gt;也来真正的南大打卡了
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/nju.jpg&quot; alt=&quot;alt text&quot;&gt;&lt;/p&gt;
-&lt;p&gt;底下有张三国杀角色牌的孙权
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/sunquan.jpg&quot; alt=&quot;alt text&quot;&gt;&lt;/p&gt;
-&lt;h4&gt;&lt;em&gt;上海与苏州&lt;/em&gt;&lt;/h4&gt;
-&lt;p&gt;能去上海就得感谢俱乐部的报销出游了，主要是去参加 CCF中国开源大会，然后去和同行伙伴们体验各种稍微有点纸醉金迷的生活（笑
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/ccf.jpg&quot; alt=&quot;alt text&quot;&gt;
-进行 github 的许多人面基
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/git.jpg&quot; alt=&quot;alt text&quot;&gt;
-因为还有时间，同住一个房间的伙伴提议要不要去苏州玩一天第二天再从上海回去，于是我们就直接出发
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/suzhou.jpg&quot; alt=&quot;alt text&quot;&gt;
-去看那里的小桥流水，享受和别人边聊天散步
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/water.jpg&quot; alt=&quot;alt text&quot;&gt;&lt;/p&gt;
-&lt;h4&gt;&lt;em&gt;厦门与福州&lt;/em&gt;&lt;/h4&gt;
-&lt;p&gt;国庆假期也不想呆宿舍闲着，于是就去了还没去过的福建，虽然也没去几天
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/west.jpg&quot; alt=&quot;alt text&quot;&gt;
-自己一个人在晚上去西湖公园散步，风很凉爽
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/south.jpg&quot; alt=&quot;alt text&quot;&gt;
-传说中的南墙啊&lt;/p&gt;
-&lt;p&gt;&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/kawaii.jpg&quot; alt=&quot;alt text&quot;&gt;
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/kawaii2.jpg&quot; alt=&quot;alt text&quot;&gt;
-在回去的滨海快线站看到的可爱的画&lt;/p&gt;
-&lt;h4&gt;&lt;em&gt;返校&lt;/em&gt;&lt;/h4&gt;
-&lt;p&gt;只记得自己大二开学当天返校的晚霞很美
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/night.jpg&quot; alt=&quot;alt text&quot;&gt;&lt;/p&gt;
-&lt;h3&gt;🤼‍♀️社交&lt;/h3&gt;
-&lt;p&gt;或许在我大多好友印象中，我就是个有很多朋友的人。当我发自内心的说自己不善交际而受到质疑的时候可以看出。不过这方面确实有在不断改变，原本比较内向，也是自从上了大学被许多积极友好的朋友们感染，而变得逐渐有点阳光外向。&lt;/p&gt;
-&lt;p&gt;而今年也是时常和朋友们出去聚餐，一起逛街一起唱歌一起看电影，过着几年前的自己难以想象的生活。最好玩的时候是自己一整周就一两天是自己独自吃饭的，其余时候都在聚餐。&lt;/p&gt;
-&lt;p&gt;当我生日时候也会有朋友们一起去 ktv 玩，吃自助火锅
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/happy.jpg&quot; alt=&quot;alt text&quot;&gt;
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/light.jpg&quot; alt=&quot;alt text&quot;&gt;
-我也会去参加别人的生日聚餐，一起聊天，认识新的朋友&lt;/p&gt;
-&lt;p&gt;这一年和老朋友逐渐熟悉，和新朋友也能比较自然的聊天。继续认识了很多世界各地的网友，也线下面基很多同伴。总的来说 CAICAII 的社交水平正在不断 UPUP&lt;/p&gt;
-&lt;h3&gt;🪄 各种 app 的年度报告&lt;/h3&gt;
-&lt;h4&gt;bilibili&lt;/h4&gt;
-&lt;p&gt;照样是高强度水 b站，但是我全勤没了是怎么回事
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/bilibili.jpg&quot; alt=&quot;alt text&quot;&gt;
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/bilibili2.jpg&quot; alt=&quot;alt text&quot;&gt;&lt;/p&gt;
-&lt;h4&gt;github&lt;/h4&gt;
-&lt;p&gt;并不高强度的码，不过自己也是逐渐上道，也相信以后能越走越远，会有更多有意义的开源贡献
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/github2.jpg&quot; alt=&quot;alt text&quot;&gt;
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/github.jpg&quot; alt=&quot;alt text&quot;&gt;&lt;/p&gt;
-&lt;h4&gt;Steam&lt;/h4&gt;
-&lt;p&gt;25 年其实玩游戏并不多，而我希望自己新的一年能多留给自己时间去多玩点游戏
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/steam.jpg&quot; alt=&quot;alt text&quot;&gt;&lt;/p&gt;
-&lt;h4&gt;网易云音乐&lt;/h4&gt;
-&lt;p&gt;似乎大家每年最期待的就是音乐播放平台的年度报告的，当然我也是
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/music.jpg&quot; alt=&quot;alt text&quot;&gt;
-依旧初音未来
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/music2.jpg&quot; alt=&quot;alt text&quot;&gt;
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/music3.jpg&quot; alt=&quot;alt text&quot;&gt;&lt;/p&gt;
-&lt;h4&gt;飞书&lt;/h4&gt;
-&lt;p&gt;主要是社团那边缘故开始用飞书，实际接触后我个人体验也挺好
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/feishu.jpg&quot; alt=&quot;alt text&quot;&gt;
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/feishu2.jpg&quot; alt=&quot;alt text&quot;&gt;
-这飞书的 emoji 挺好玩的
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/feishu3.jpg&quot; alt=&quot;alt text&quot;&gt;&lt;/p&gt;
-&lt;h4&gt;知乎&lt;/h4&gt;
-&lt;p&gt;今年知乎的使用率并不算高，不过个人感觉这样就好
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/zhihu.jpg&quot; alt=&quot;alt text&quot;&gt;&lt;/p&gt;
-&lt;h2&gt;🎊 2026&lt;/h2&gt;
-&lt;h3&gt;OKR&lt;/h3&gt;
-&lt;ul&gt;
-&lt;li&gt;O1: In excellent health
-&lt;ul&gt;
-&lt;li&gt;KR1: Early to bed and early to rise, 00:30-8:00&lt;/li&gt;
-&lt;li&gt;KR2: Healthy eating, less beverages, more protein and less sugar&lt;/li&gt;
-&lt;li&gt;KR3: Stick to exercise, combining aerobic and anaerobic workouts, with at least 4 times per week&lt;/li&gt;
-&lt;/ul&gt;
-&lt;/li&gt;
-&lt;li&gt;O2: Knowledge overflows my brain
-&lt;ul&gt;
-&lt;li&gt;KR1: Read for at least 7 hours per week&lt;/li&gt;
-&lt;li&gt;KR2: Take notes on thoughts while reading, and write a book review after finishing the reading&lt;/li&gt;
-&lt;/ul&gt;
-&lt;/li&gt;
-&lt;li&gt;O3: Be proficient in Japanese
-&lt;ul&gt;
-&lt;li&gt;KR1: Can play untranslated Galgame.&lt;/li&gt;
-&lt;li&gt;KR2: Can understand what anime characters are saying without subtitles&lt;/li&gt;
-&lt;/ul&gt;
-&lt;/li&gt;
-&lt;li&gt;O4: Become Apache committer
-&lt;ul&gt;
-&lt;li&gt;KR1: Complete more feature-related issues&lt;/li&gt;
-&lt;li&gt;KR2: Write more technical solutions and project documents&lt;/li&gt;
-&lt;/ul&gt;
-&lt;/li&gt;
-&lt;li&gt;O5: Highly productive like a sow
-&lt;ul&gt;
-&lt;li&gt;KR1: Blog, at least 1 blog per month&lt;/li&gt;
-&lt;/ul&gt;
-&lt;/li&gt;
-&lt;/ul&gt;
-&lt;h3&gt;结尾&lt;/h3&gt;
-&lt;p&gt;&lt;em&gt;2025年过去了，我无比怀念它，而我也相信 2026年将会更加精彩，大家辛苦了&lt;/em&gt;&lt;/p&gt;
-&lt;p&gt;乾杯 - ( ゜- ゜)つロ
-&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/2026.jpg&quot; alt=&quot;alt text&quot;&gt;&lt;/p&gt;
-</content:encoded><category>总结</category></item></channel></rss>
+</content:encoded><category>开源经验</category></item></channel></rss>
