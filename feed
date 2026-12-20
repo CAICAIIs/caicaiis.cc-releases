@@ -1,4 +1,74 @@
-<?xml version="1.0" encoding="UTF-8"?><rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel><title>CAICAIIs</title><description>愚者在月影之中怀抱虚妄</description><link>https://caicaiis.cc</link><item><title>GSoC 2026 Wrap-up: Seata-Go and seata-ctl finally feel usable</title><link>https://caicaiis.cc/6/gsoc-seata-ctl</link><guid>10-60</guid><description>My GSoC notes on Seata-Go multi-registry work and seata-ctl read-only diagnostics</description><pubDate>Mon, 24 Aug 2026 00:00:00 GMT</pubDate><content:encoded>&lt;p&gt;This is my wrap-up for this GSoC.&lt;/p&gt;
+<?xml version="1.0" encoding="UTF-8"?><rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel><title>CAICAIIs</title><description>愚者在月影之中怀抱虚妄</description><link>https://caicaiis.cc</link><item><title>先把上一轮的 KV 留住，再决定放在哪一层</title><link>https://caicaiis.cc/7/agentic-kv-cache-pool</link><guid>10-70</guid><description>记一下怎么用无租约单边 RDMA 和轻量软状态目录，把 Mooncake 和 vLLM 里的 HBM、DRAM 和 SSD 接成一个分级缓存池。</description><pubDate>Sun, 20 Dec 2026 10:00:00 GMT</pubDate><content:encoded>&lt;p&gt;最近在看魔搭 AI 公开赛的 &lt;a href=&quot;https://modelscope.cn/active/AIHT2027?topic=3.4&quot;&gt;3.4「加速 agentic 负载推理的分布式多级 KV cache 池」&lt;/a&gt;。然后这道题要把跨节点的 HBM、DRAM 和 SSD 去串成一个 KV Cache 池，要跑通跨请求复用，然后再验证缓存放在哪一层、什么时候淘汰、要不要提前搬呢，还有就是这些会不会拖慢正常的推理。&lt;/p&gt;
+&lt;blockquote&gt;
+&lt;p&gt;&lt;strong&gt;TL;DR：打算分三步做这个课题&lt;/strong&gt;&lt;/p&gt;
+&lt;ol&gt;
+&lt;li&gt;先加一个纯内存的轻量软状态目录，记下各实例写完的显存块和 &lt;code&gt;(epoch, gen)&lt;/code&gt;。vLLM 还是自己管显存块池（&lt;code&gt;BlockPool&lt;/code&gt;），B 这边直接用单边 RDMA 去拉 A 的显存，拉完再批量读一次 host &lt;code&gt;gen[]&lt;/code&gt; 确认没被覆盖，A 的调度循环全程就不用管。&lt;/li&gt;
+&lt;li&gt;给 &lt;code&gt;MooncakeStoreConnector&lt;/code&gt; 和对端显存子连接器补上分段加载，接进 &lt;code&gt;MultiConnector&lt;/code&gt; 的 &lt;code&gt;load_policy=&amp;quot;range_aware&amp;quot;&lt;/code&gt; 并行拼前缀；A 淘汰太快时直接跳过，同时来读的节点太多就转存到 Store。显存快不够用时，后台把目录里只剩本地一份的冷块提前异步写进 DRAM/SSD，同时按工具等待时间调整淘汰优先级。&lt;/li&gt;
+&lt;li&gt;最后用 AgentX 的 Weka 轨迹做多轮回放，对比粘性路由、不同主机内存大小下的主线 Store、全读对端和并行拼装，主要看 TTFT、源端 Decode 延迟、Store 写流量和 &lt;code&gt;gen&lt;/code&gt; 冲突率；再做覆盖、取消、重启测试确认输出没错。&lt;/li&gt;
+&lt;/ol&gt;
+&lt;/blockquote&gt;
+&lt;p&gt;&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/7/agentic-kv-cache-pool/attachments/arch.png&quot; alt=&quot;整体架构：轻量目录记着对端显存的位置和版本号，B 并行去拉 Store 和对端显存，读完批量核对 gen。&quot;&gt;&lt;/p&gt;
+&lt;p&gt;（用 ai 大人帮我先画了图）&lt;/p&gt;
+&lt;h2&gt;为什么先从远程 HBM 下手&lt;/h2&gt;
+&lt;p&gt;平时我在 &lt;a href=&quot;https://github.com/kvcache-ai/Mooncake&quot;&gt;Mooncake&lt;/a&gt; 主要维护 Store 和传输引擎，&lt;a href=&quot;https://github.com/vllm-project/vllm&quot;&gt;vLLM&lt;/a&gt; 这边看得比较多的是 P/D 分离。vLLM 里本来就有 &lt;a href=&quot;https://github.com/vllm-project/vllm/blob/aa95b6f13c622222dc77e47b935515654c08336c/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/connector.py&quot;&gt;MooncakeStoreConnector&lt;/a&gt;，配 Mooncake Store 已经能把 KV 写进 DRAM 或 SSD 再读回来，所以 Store 这层其实是现成的，少的是直接从另一台机器显存里拉 KV 这块。&lt;/p&gt;
+&lt;p&gt;另外还有个之前遇到过的情况。之前给 vLLM 写 &lt;a href=&quot;https://github.com/vllm-project/vllm/pull/72612&quot;&gt;RD2H&lt;/a&gt; 时，我让 Prefill 先把 KV 写到 Decode 的主机内存里，等后面 Decode 显存紧张把前缀淘汰掉、同一段前缀再来时，Decode 直接从本机内存拷回显存，不用再找 Prefill 跨机拉。那次 H20 测试里，重载这一下的跨机 RDMA 确实从 53.22 MB 降到了 0，但 Decode 首 token 延迟也只从 30.5 ms 降到 27.9 ms，因为本机 H2D 拷贝、排队和计算都还在。所以后面读对端显存时，我不太想再去对端的调度循环里加锁排队。&lt;/p&gt;
+&lt;h2&gt;第一步，无租约读 A 的显存&lt;/h2&gt;
+&lt;p&gt;先看个最简单的场景：A 和 B 两个实例跑同一个全注意力模型，TP 配置和 KV 布局都一样。上一轮在 A 上算完，下一轮路由到了 B。&lt;/p&gt;
+&lt;p&gt;比如新请求前面有 32K token 的代码和对话记录，末尾多了 2K 报错，总共 34K。B 本地只命中了前 8K，Store 里有前 28K，A 显存里的 32K 也还在。扣掉本地的 8K，如果只能二选一，要么从 Store 读 20K 再算 6K，要么全从 A 读 24K 再算 2K。但这两段其实可以同时拉：B 一边从 Store 读 &lt;code&gt;8–28K&lt;/code&gt;（20K），一边从 A 读 &lt;code&gt;28–32K&lt;/code&gt;（4K），自己只算最后 2K。下图里每格代表 2K token。&lt;/p&gt;
+&lt;p&gt;&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/7/agentic-kv-cache-pool/attachments/prefix.png&quot; alt=&quot;一条 34K 的请求，B 可以并行从 Store 读 8–28K、从对端 A 读 28–32K，最后只重算 2K。&quot;&gt;&lt;/p&gt;
+&lt;p&gt;写 &lt;a href=&quot;https://github.com/vllm-project/vllm/pull/61974&quot;&gt;MooncakePullConnector&lt;/a&gt; 的时候，我也做过从对端显存拉 KV，但这里麻烦的点不一样：Agent 跑单测、等工具返回时，A 上那条请求早就结束了。纯 RDMA 只管把数据传过去，不管请求结束后这些块还能活多久。&lt;/p&gt;
+&lt;p&gt;比如 B 想读的某段 KV 落在 A 的 7 号物理块。上一轮一结束，7 号块的引用计数就掉回 0，随时可能被 A 分给新请求。要防读到一半块被覆盖，最常见的做法（比如 vLLM &lt;a href=&quot;https://github.com/vllm-project/vllm/issues/64295&quot;&gt;RFC #64295&lt;/a&gt;）是加远端租约：B 读之前先发 RPC 给 A，等 A 把块锁住再读，读完再通知释放。&lt;/p&gt;
+&lt;p&gt;但在多轮 Agent 里，远端租约有两个麻烦。先说延迟，vLLM 的 &lt;code&gt;BlockPool&lt;/code&gt; 无锁，只能由 A 的调度线程改，加引用就得等 A 走到下一个调度 step 边界，忙的时候一个 step 要 15–40 ms；上面并行拼装里 A 这段才 &lt;code&gt;4K&lt;/code&gt;（0.5 GiB），传过去只要 20 ms 左右，等租约反而比传数据还久。另外清理状态也很麻烦，B 读到一半取消或者崩了，没来得及发释放消息，A 的块就会一直锁着；为了防泄漏还得写一套 TTL、心跳续约和取消清理逻辑，A 的显存回收就跟 B 的网络状态绑死了。&lt;/p&gt;
+&lt;p&gt;所以我想是有没有更轻的办法呢，不去做远端租约，而是借 Linux 内核里 &lt;a href=&quot;https://docs.kernel.org/locking/seqlock.html&quot;&gt;Seqlock（顺序锁）&lt;/a&gt;的思路，改成单边 RDMA 乐观读加 &lt;code&gt;gen[]&lt;/code&gt; 校验：&lt;/p&gt;
+&lt;p&gt;&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/7/agentic-kv-cache-pool/attachments/lease-vs-opt.png&quot; alt=&quot;远端租约需要先等 A 走到调度 step 边界再传输，无租约乐观读直接拉取并在结束后批量读 gen 校验。&quot;&gt;&lt;/p&gt;
+&lt;ol&gt;
+&lt;li&gt;A 在注册给 RDMA 的连续 host 内存里，给每个逻辑块放一个 64 位递增计数 &lt;code&gt;gen[block_id]&lt;/code&gt;，再带上实例启动 &lt;code&gt;epoch&lt;/code&gt;（免得 A 重启后 &lt;code&gt;gen&lt;/code&gt; 从 0 开始撞号）。调度器每次准备重新分配这个块时，在下发写 kernel &lt;strong&gt;之前&lt;/strong&gt;先把 &lt;code&gt;gen[block_id]&lt;/code&gt; 加一。&lt;/li&gt;
+&lt;li&gt;&lt;a href=&quot;https://github.com/vllm-project/vllm/blob/62ff14d72015883b4718576dce9025cb34f6223a/vllm/v1/core/block_pool.py#L279-L305&quot;&gt;vLLM 把块哈希写进前缀缓存的时机&lt;/a&gt;可能早于 GPU forward 写完 KV（此时 GPU 还没把数据真正写进显存），所以 A 要把分配时记下的 &lt;code&gt;g0&lt;/code&gt; 绑在 CUDA event 上，等 GPU 写完再核对一次 &lt;code&gt;current_gen == g0&lt;/code&gt;，没变才上报，免得回调来晚了把旧 KV 配上了新版本号。&lt;/li&gt;
+&lt;li&gt;B 从目录拿到 &lt;code&gt;(block_id, epoch, g0)&lt;/code&gt;，直接发单边 RDMA Read 把 KV 拉到自己目标块；&lt;strong&gt;等这批 RDMA Read 的 CQE 全回来后&lt;/strong&gt;，再对连续的 &lt;code&gt;gen[]&lt;/code&gt; 表发一次批量 RDMA Read，把对应块的版本号一次拉回来核对，省得逐块多跑几百次 RTT。&lt;/li&gt;
+&lt;li&gt;读回来的 &lt;code&gt;(epoch, gen)&lt;/code&gt; 没变，B 做完 GPU stream 同步就能直接拿去算；只要对不上（哪怕 A 刚准备复用），就把这一段扔掉，改读 Store 或局部重算。&lt;/li&gt;
+&lt;/ol&gt;
+&lt;p&gt;&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/7/agentic-kv-cache-pool/attachments/read.png&quot; alt=&quot;类似 Seqlock 的校验流程：正常读取期间 gen 没变就直接生效；一旦 A 复用前把 gen 加一，B 读完就能查出来并回退。&quot;&gt;&lt;/p&gt;
+&lt;p&gt;这样 A 的调度循环基本不用管这些读请求，没有 RPC 排队，B 半路取消或崩了也不会锁死 A 的显存。另外在 vLLM v1 里，&lt;code&gt;BlockPool&lt;/code&gt; 是由 EngineCore 统一管逻辑块的，多卡 TP 下也只需要维护和校验一份 &lt;code&gt;gen[]&lt;/code&gt;。&lt;/p&gt;
+&lt;p&gt;当然这么做也有短板：高峰期 A 显存快打满、淘汰很快时，传到一半被覆写就白费了 RDMA 带宽；另外要是七八个子 Agent 同时来读 A 的同一段前缀，A 自己不知道这块很热，本地 LRU 照样会把它淘汰掉。遇到这两种情况，我打算是可以在目录层那去加比如以下两层保护：&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;A 上报目录时把剩余空闲块数和淘汰事件一起发过去（过滤掉半满块写满更新哈希时触发的移除），目录顺便算一下 A 的淘汰速率。一旦 A 淘汰太快，或者最近一段时间的 &lt;code&gt;gen&lt;/code&gt; 冲突率超过阈值（比如 5%），就直接跳过 A 改走 Store 或重算，免得本来就堵的时候还在白费带宽。&lt;/li&gt;
+&lt;li&gt;1 台 A 扛 8 台 B 的网卡本来也不合理，目录看到同一前缀的并发读突然上来时，干脆把这段写进 Store（DRAM 池），让大家都去读 Store，别全挤在一台 A 上。&lt;/li&gt;
+&lt;/ul&gt;
+&lt;h2&gt;vLLM 和 Mooncake 怎么接&lt;/h2&gt;
+&lt;p&gt;Mooncake 支持把&lt;a href=&quot;https://github.com/kvcache-ai/Mooncake/blob/d016d2163376531d0977ef7b04df714a0156fe83/mooncake-store/include/real_client.h#L1134-L1150&quot;&gt;调用方提供的显存挂成一个 segment&lt;/a&gt;，但空间一旦交给 Store，Store 就会在上面自己分配对象，vLLM 正在管着的 &lt;code&gt;BlockPool&lt;/code&gt; 显然不能让它再分配一遍。&lt;/p&gt;
+&lt;p&gt;对端 HBM 里的块随时可能被 A 原地覆写，跟 Store 里统一管理的持久化对象不是一回事。所以这块索引干脆做成单独的纯内存轻量目录，专门收 vLLM 批量上报的 &lt;code&gt;block_id&lt;/code&gt;、&lt;code&gt;gen&lt;/code&gt;、&lt;code&gt;epoch&lt;/code&gt; 和剩余显存块数；Mooncake 这边还是负责 Transfer Engine 的批量单边 RDMA 读和 &lt;code&gt;gen[]&lt;/code&gt; 校验，以及 Store 的冷盘和 &lt;a href=&quot;https://github.com/kvcache-ai/Mooncake/pull/4858&quot;&gt;soft pin&lt;/a&gt;。&lt;/p&gt;
+&lt;p&gt;vLLM 这边会直接基于最新主线开发，主线已经带了把块降到优先淘汰队尾的 &lt;a href=&quot;https://github.com/vllm-project/vllm/pull/74537&quot;&gt;BlockPool.deprioritize_blocks&lt;/a&gt; 和传输校验和开关 &lt;a href=&quot;https://github.com/vllm-project/vllm/pull/72296&quot;&gt;enable_kv_checksum&lt;/a&gt;。翻了 &lt;a href=&quot;https://github.com/vllm-project/vllm/blob/62ff14d72015883b4718576dce9025cb34f6223a/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py#L776-L885&quot;&gt;MultiConnector.get_num_new_matched_tokens&lt;/a&gt; 后也发现，里面已经内置了 &lt;a href=&quot;https://github.com/vllm-project/vllm/pull/54240&quot;&gt;&lt;code&gt;load_policy=&amp;quot;range_aware&amp;quot;&lt;/code&gt;&lt;/a&gt;，本来就能按段拼前缀：&lt;/p&gt;
+&lt;pre&gt;&lt;code class=&quot;language-python&quot;&gt;if any(toks is None for toks, _ in raw_matches):
+    return (None, False)
+...
+for i, ((toks, _), connector) in enumerate(zip(matches, self._connectors)):
+    endpoint = num_computed_tokens + toks
+    if endpoint &amp;lt;= covered or not connector.supports_load_range:
+        continue
+    ...
+    ranges[i] = KVLoadRange(covered, endpoint)
+    covered = endpoint
+&lt;/code&gt;&lt;/pre&gt;
+&lt;p&gt;不过查完源码发现，目前主线里的 &lt;code&gt;MooncakeStoreConnector&lt;/code&gt; 还没实现分段加载接口（&lt;code&gt;supports_load_range&lt;/code&gt; 和按区间分配目标块的 &lt;code&gt;update_state_after_alloc_for_range&lt;/code&gt;），直接放进 &lt;code&gt;range_aware&lt;/code&gt; 会被上面那行判断跳过。所以不用重写整个选择循环，照着 &lt;code&gt;range_aware&lt;/code&gt; 补四处改动就行：&lt;/p&gt;
+&lt;ol&gt;
+&lt;li&gt;先给 &lt;code&gt;MooncakeStoreConnector&lt;/code&gt; 和新的对端显存子连接器补上 &lt;code&gt;supports_load_range&lt;/code&gt;、&lt;code&gt;update_state_after_alloc_for_range&lt;/code&gt; 以及对应的 worker 范围切片，两路才能真正拼起来；另外对端 HBM 得和 Store 一样走 async，混用 sync 和 async 会退回单连接器加载。&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;get_num_new_matched_tokens&lt;/code&gt; 跑在调度主循环里，不能发跨机同步查询。查询只读同步到本地的目录快照，需要异步等时就返回 &lt;code&gt;None&lt;/code&gt;，让下一轮调度再问。&lt;/li&gt;
+&lt;li&gt;现在的 &lt;code&gt;range_aware&lt;/code&gt; 是按配置顺序贪心往后拼 &lt;code&gt;covered&lt;/code&gt;，不管每条路的带宽、排队和剩余计算。后面要让选路逻辑结合剩余显存、冲突率和源端负载，决定每段从 Store 还是对端 HBM 拉，对端太忙时直接跳过。&lt;/li&gt;
+&lt;li&gt;vLLM 核心其实支持通过 &lt;code&gt;invalid_block_ids&lt;/code&gt; 只作废出错的块、保住前面已经有效的前缀，只是 &lt;code&gt;MultiConnector&lt;/code&gt; 的 range 路径现在会把任一子连接器失败当成整条请求失败（&lt;code&gt;failed_recving&lt;/code&gt;），导致 Store 拉好的前 &lt;code&gt;20K&lt;/code&gt; 也跟着清零。后面改成对端 &lt;code&gt;gen&lt;/code&gt; 校验失败只标尾段失效，保住前面已经拉好的部分，只把尾段退回 Store 或局部重算；同时得等 B 侧还没传完的 RDMA 写完目标块再报失败，免得晚到的数据把重算好的 KV 盖掉。&lt;/li&gt;
+&lt;/ol&gt;
+&lt;h2&gt;接成三级池以后&lt;/h2&gt;
+&lt;p&gt;把显存里的冷块写进 Store，不能等到块被淘汰那一刻才动手。vLLM 给新请求分配显存块（&lt;a href=&quot;https://github.com/vllm-project/vllm/blob/62ff14d72015883b4718576dce9025cb34f6223a/vllm/v1/core/block_pool.py#L702-L743&quot;&gt;BlockPool.get_new_blocks()&lt;/a&gt;）是在调度主循环里同步跑的，淘汰旧块时会直接把显存分出去，没法停下来等跨机写 Store。所以准备改成空闲显存快不够时，让后台提前把 LRU 尾部那些冷块刷进 Store。如果目录里显示别的 GPU 上还有副本就直接跳过，只写本地只剩这一份、而且 Store 里还没有的块，写完后调 &lt;code&gt;deprioritize_blocks&lt;/code&gt; 把它们放到优先淘汰的位置。&lt;/p&gt;
+&lt;p&gt;提前预取这块，我暂时不打算做。路由本来就不好预测准，Agent 等工具返回的时间又比搬数据长得多，提前搬能省下的时间很有限，前面 RD2H 实测也就省了 2.6 ms。倒不如在工具调用开始时按工具类型大概估一下要等多久，等待时间长的前缀直接调 &lt;code&gt;deprioritize_blocks&lt;/code&gt; 让后台先挪进 Store，在 Store 里靠主线的 soft pin（给后面还会用的块加个短时淘汰保护）留着就行。&lt;/p&gt;
+&lt;p&gt;回到前面那条 34K 请求的例子，按单 token 128 KiB KV、多节点 Store 聚合读 40 GiB/s、单卡 A 单口 RDMA 25 GiB/s 粗算一下（仅作算例）：&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;仅读 Store：2.5 GiB 读 &lt;code&gt;62.5 ms&lt;/code&gt; + 6K 重算（假设 &lt;code&gt;140 ms&lt;/code&gt;）= &lt;code&gt;202.5 ms&lt;/code&gt;。&lt;/li&gt;
+&lt;li&gt;全读对端 A：3 GiB 读 &lt;code&gt;120 ms&lt;/code&gt; + 2K 重算（假设 &lt;code&gt;50 ms&lt;/code&gt;）= &lt;code&gt;170 ms&lt;/code&gt;；排队超过 &lt;code&gt;32.5 ms&lt;/code&gt; 就不如纯 Store。&lt;/li&gt;
+&lt;li&gt;并行拼装（Store 20K + 对端 4K）：对端只读 0.5 GiB（&lt;code&gt;20 ms&lt;/code&gt;），和 Store 并行总耗时 &lt;code&gt;max(62.5, 20 + 排队) + 50 ms&lt;/code&gt;。排队在 &lt;code&gt;42.5 ms&lt;/code&gt; 内全被 Store 盖住，总耗时就是 &lt;code&gt;112.5 ms&lt;/code&gt;；超过 &lt;code&gt;132.5 ms&lt;/code&gt; 才不如纯 Store。&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;&lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/7/agentic-kv-cache-pool/attachments/threshold.png&quot; alt=&quot;算例中，并行拼装（Store 20K + 对端 4K）最低 112.5 ms，42.5 ms 以内的排队时间都被 Store 盖住了，直到 132.5 ms 才不如仅读 Store。&quot;&gt;&lt;/p&gt;
+&lt;p&gt;后面会在同构 TP、全注意力模型上跑实测，参考 &lt;a href=&quot;https://vllm.ai/blog/2026-09-08-vllm-agentx&quot;&gt;vLLM × AgentX&lt;/a&gt; 和 &lt;a href=&quot;https://github.com/vllm-project/vllm/issues/64295&quot;&gt;RFC #64295&lt;/a&gt;，用 &lt;a href=&quot;https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126-256k&quot;&gt;Weka 轨迹&lt;/a&gt;做固定并发会话的 closed-loop 回放。对照跑四组：粘性路由本地 HBM、主线 Store、全读对端和并行拼装，另外再把主机内存调小测一轮。除了总吞吐和 TTFT（P50/P90/P99），也会一起看源端 A 的 Decode P99 ITL、各层命中占比、Store 写流量降了多少，以及显存用到 70–85% 和 95%+ 时的 &lt;code&gt;gen&lt;/code&gt; 冲突率和跳过对端的次数。&lt;/p&gt;
+&lt;p&gt;故障测试会故意在传输中途覆盖 A 的 7 号块，再混着半路取消和 A 重启一起测，同时打开主线的 &lt;code&gt;enable_kv_checksum&lt;/code&gt;，核对输出跟本地冷算一致。代码准备按 &lt;code&gt;MooncakeStoreConnector&lt;/code&gt; 的分段加载、轻量软状态目录和 Transfer Engine 批量校验这三块分开实现，方便后面直接给上游提 PR。&lt;/p&gt;
+</content:encoded><category>开源经验</category></item><item><title>GSoC 2026 Wrap-up: Seata-Go and seata-ctl finally feel usable</title><link>https://caicaiis.cc/6/gsoc-seata-ctl</link><guid>10-60</guid><description>My GSoC notes on Seata-Go multi-registry work and seata-ctl read-only diagnostics</description><pubDate>Mon, 24 Aug 2026 00:00:00 GMT</pubDate><content:encoded>&lt;p&gt;This is my wrap-up for this GSoC.&lt;/p&gt;
 &lt;p&gt;The project started as two separate tracks. One track was Seata-Go: tighten the registry layer, make address updates flow into the connection layer, and leave room for Nacos, ZooKeeper, Consul, and Redis later. The other track was seata-ctl: turn the REPL into a real read-only diagnostic entry point.&lt;/p&gt;
 &lt;p&gt;That split mattered. The Go side is about discovery and connection management. The CLI side is about visibility and day-to-day troubleshooting. They solve different problems, but they belong to the same story: make Seata easier to operate.&lt;/p&gt;
 &lt;p&gt;I also found that this kind of project is easier to land when the scope is split by user behavior instead of by internal package boundaries. I did not ask, &amp;quot;what can I add to this repo?&amp;quot; I asked, &amp;quot;what is the next thing a user would actually need when Seata is not behaving?&amp;quot; That led naturally to a read-only diagnostic path first, and a registry/connection path that could keep evolving underneath it.&lt;/p&gt;
@@ -1097,6 +1167,4 @@ MaxElapsedTime: 0       // 永不超时，持续重试
 &lt;p&gt;&lt;em&gt;2025年过去了，我无比怀念它，而我也相信 2026年将会更加精彩，大家辛苦了&lt;/em&gt;&lt;/p&gt;
 &lt;p&gt;乾杯 - ( ゜- ゜)つロ
 &lt;img src=&quot;https://raw.githubusercontent.com/CAICAIIs/CAICAIIs.cc/refs/heads/main/src/content/post/2/summary/attachments/2026.jpg&quot; alt=&quot;alt text&quot;&gt;&lt;/p&gt;
-</content:encoded><category>总结</category></item><item><title>Hello World!</title><link>https://caicaiis.cc/1/ciallo</link><guid>10-50</guid><description>Ciallo～(∠・ω&lt; )⌒★</description><pubDate>Sat, 27 Dec 2025 00:00:00 GMT</pubDate><content:encoded>&lt;p&gt;Ciallo～(∠・ω&amp;lt; )⌒★
-你好呀👋，这里是彩彩&lt;/p&gt;
-</content:encoded><category>轻分享</category></item></channel></rss>
+</content:encoded><category>总结</category></item></channel></rss>
